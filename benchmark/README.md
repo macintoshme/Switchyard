@@ -3,6 +3,8 @@
 
 # Harbor Benchmarks
 
+For recorded results and their routing configs, see [Benchmarks](../docs/benchmarks.md).
+
 Use this guide to run Harbor Terminal-Bench Lite from a fresh Switchyard clone.
 It covers the two smoke paths most people need first:
 
@@ -15,6 +17,9 @@ Harbor directly at the upstream provider.
 
 For a small automated MMLU-Redux example using NeMo Gym instead of Harbor, see
 [Evaluate Switchyard routing with NeMo Gym](nemo_gym/README.md).
+
+For task-level decision-model routing, see the
+[Jev routing profile](routing-profiles/tb21-jev-opus-glm.toml).
 
 ## Prerequisites
 
@@ -331,114 +336,96 @@ Only reuse the image when you know it already contains the current Rust `switchy
 
 ## DeepSWE v1.1
 
-DeepSWE uses Harbor's task format but its own runner, [Pier](https://github.com/datacurve-ai/pier)
-(required since v1.1 for the separate-verifier/collect-hook pattern). It is not part of
-`run-baseline.sh`.
+Run Codex on a DeepSWE task in Docker with Harbor and route its Responses requests
+through your local Switchyard server.
 
-See [DeepSWE v1.1 qualification settings](DEEPSWE_V11_QUALIFICATION.md) for the exact
-versions, timeouts, scoring rules, and routing profiles used for qualification.
+From the Switchyard repo root, check out the dataset and select a task.
 
 ```bash
 git clone https://github.com/datacurve-ai/deep-swe benchmark/datasets/deep-swe
-uv tool install 'datacurve-pier>0.3.0'
+git -C benchmark/datasets/deep-swe checkout 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea
+task=benchmark/datasets/deep-swe/tasks/anko-default-function-arguments
 ```
 
-Direct upstream:
+### Start Switchyard
+
+Use your strategy config or adapt the [single-model example](server-configs/deepswe-single.toml).
+Set the client's `base_url`, `format`, and `api_key_env` for your provider and the
+target's `id` for your model. In a second terminal on the Linux Docker host, export
+the configured key and bind the server to the Docker bridge to limit access to the route.
 
 ```bash
-export OPENAI_API_KEY="..."
-pier run -p benchmark/datasets/deep-swe/tasks --agent mini-swe-agent --model openai/gpt-5.5
+config=benchmark/server-configs/deepswe-single.toml
+cargo install --locked --path crates/switchyard-server
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+switchyard-server --config "$config" --host "$bridge" --port 8080
 ```
 
-Switchyard routing: start the server, then point the agent's OpenAI client at it through `--ae`.
-Pier's Docker environment routes all agent traffic through a policy proxy whose `Safe_ports` ACL
-only allows ports 80/443, so bind Switchyard to 443:
+### Run Codex through Switchyard with Harbor
+
+Docker's Linux kernel needs `nft_fib_inet` support. On ARM, enable amd64 emulation
+and pull the task's `environment.docker_image` with `docker pull --platform linux/amd64`.
+
+In the first terminal, point Codex at the bridge URL. Replace `deepswe-single`
+with your route ID if you selected a different config.
 
 ```bash
-switchyard-server --config benchmark/server-configs/deepswe-single.toml \
-  --host 0.0.0.0 --port 443
-
-pier run -p benchmark/datasets/deep-swe/tasks --agent mini-swe-agent \
-  --model openai/deepswe-single \
-  --ae OPENAI_BASE_URL=http://host.docker.internal:443/v1 \
-  --ae OPENAI_API_KEY=unused
+uv venv --python 3.12 benchmark/.venv
+uv pip install --python benchmark/.venv/bin/python 'harbor==0.26.0'
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+OPENAI_API_KEY=unused benchmark/.venv/bin/harbor run --env docker -p "$task" -a codex \
+  -m openai/deepswe-single --base-url "http://$bridge:8080/v1" \
+  --ak version=0.154.0 --ak web_search=disabled --effort max
 ```
 
-`--agent codex` reads the same `OPENAI_BASE_URL`/`OPENAI_API_KEY` pair through `--ae`:
+The [qualification settings](DEEPSWE_V11_QUALIFICATION.md)
+list the routing profiles used for the [published results](../docs/benchmarks.md#deepswe).
+For a direct baseline, substitute the provider's Responses URL, model ID and key.
+
+For closed-book runs, also block hosted web tools at the gateway. To run fully
+offline, configure Switchyard to use a local model and stage the dependencies below.
+
+<details>
+<summary>Offline setup</summary>
+
+While connected, run the oracle once to cache the Docker images. It uses the
+reference solution and needs no API key. Expect reward 1 in `verifier/reward.json`.
 
 ```bash
-pier run -p benchmark/datasets/deep-swe/tasks --agent codex \
-  --model openai/deepswe-single \
-  --ae OPENAI_BASE_URL=http://host.docker.internal:443/v1 \
-  --ae OPENAI_API_KEY=unused
+benchmark/.venv/bin/harbor run --env docker -p "$task" -a oracle
 ```
 
-`host.docker.internal` requires Docker Desktop; on Linux, pass the host's Docker-bridge address
-instead. Binding port 443 needs elevated privileges on most Linux hosts (`sudo`, or
-`setcap 'cap_net_bind_service=+ep'` on the binary).
-
-Advisor-gate routing (GPT-5.6 Luna executes; GPT-5.6 Sol reviews its "done" claims, up to
-three per task) measured 57.5% +/- 3.2 on the full 113 tasks (k=3, closed-book). The profile
-keeps the routing parameters exactly as run and reaches both models through OpenRouter, so it
-needs only `OPENROUTER_API_KEY`. The measured runs had Codex at reasoning effort `max`
-(`model_reasoning_effort = "max"` in the agent's Codex config); the profile forces `max` on
-both models server-side regardless:
+Stage the Codex binaries on the Docker host.
 
 ```bash
-export OPENROUTER_API_KEY="..."
-switchyard-server --config benchmark/routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml \
-  --host 0.0.0.0 --port 443
-
-pier run -p benchmark/datasets/deep-swe/tasks --agent codex \
-  --model openai/switchyard \
-  --ae OPENAI_BASE_URL=http://host.docker.internal:443/v1 \
-  --ae OPENAI_API_KEY=unused
+bundle_dir=$(mktemp -d "$PWD/benchmark/datasets/codex.XXXXXX")
+archive=$(npm pack --silent --pack-destination "$bundle_dir" '@openai/codex@0.154.0-linux-x64')
+tar -xzf "$bundle_dir/$archive" -C "$bundle_dir"
+dist="$bundle_dir/package/vendor/x86_64-unknown-linux-musl"
+mounts=$(jq -cn --arg d "$dist" '[
+  {type:"bind", source:($d+"/bin/codex"), target:"/usr/local/bin/codex", read_only:true},
+  {type:"bind", source:($d+"/codex-path/rg"), target:"/usr/local/bin/rg", read_only:true}
+]')
 ```
 
-Plan/execute routing uses GPT-5.6 Sol for repository inspection and planning, then hands the
-full trajectory to GPT-5.6 Luna after the first mutation. It measured 60.8% +/- 5.3 at
-$180.51 +/- 9.43 per run on the full closed-book benchmark (k=3). The profile preserves the
-exact planning prompt and routing policy, with provider settings adapted from NVIDIA Inference
-Hub to OpenRouter:
+Add `--ak skip_install=true --mounts "$mounts"` to the Codex command.
+
+</details>
+
+### Use Pier with the same route
+
+For [Pier](https://github.com/datacurve-ai/pier) 0.3.1, start Switchyard with
+`--port 443` in the [server command above](#start-switchyard). Pier's proxy allows
+ports 80 and 443. Binding port 443 on Linux may require `CAP_NET_BIND_SERVICE`.
 
 ```bash
-export OPENROUTER_API_KEY="..."
-switchyard-server \
-  --config benchmark/routing-profiles/deepswe-v11-plan-execute-luna-sol.toml \
-  --host 0.0.0.0 --port 443
-
-pier run -p benchmark/datasets/deep-swe/tasks --agent codex \
-  --model openai/switchyard \
-  --ae OPENAI_BASE_URL=http://host.docker.internal:443/v1 \
-  --ae OPENAI_API_KEY=unused
+uv tool install --python 3.12 --with 'harbor==0.23.0' 'datacurve-pier==0.3.1'
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+pier run -p "$task" --agent codex --model openai/deepswe-single \
+  --ae OPENAI_BASE_URL="http://$bridge:443/v1" --ae OPENAI_API_KEY=unused
 ```
 
-The qualified stage-router profile (GPT-5.6 Luna efficient tier, GPT-5.6 Sol capable tier) solved
-76/113 tasks (67.3% strict) on the full closed-book benchmark. Its routing policy is published
-with OpenRouter provider settings so the file runs as-is with `OPENROUTER_API_KEY`. The header
-records the Switchyard commit, model ids, harness inputs, run id, and the one crashed task. The
-profile's public route id is `gpt-5.6-luna`, matching the qualification run:
-
-```bash
-export OPENROUTER_API_KEY="..."
-switchyard-server \
-  --config benchmark/routing-profiles/deepswe-v11-stage-router-luna-sol.toml \
-  --host 0.0.0.0 --port 443
-
-pier run -p benchmark/datasets/deep-swe/tasks --agent codex \
-  --model openai/gpt-5.6-luna \
-  --ae OPENAI_BASE_URL=http://host.docker.internal:443/v1 \
-  --ae OPENAI_API_KEY=unused
-```
-
-Smoke subset:
-
-```bash
-pier run -p benchmark/datasets/deep-swe/tasks --agent mini-swe-agent \
-  --model openai/gpt-5.5 --n-tasks 1 --sample-seed 0
-```
-
-Results land under `jobs/<job-name>/`, per Pier's own layout.
+For the full corpus, replace `"$task"` with `benchmark/datasets/deep-swe/tasks`.
 
 ## Troubleshooting
 

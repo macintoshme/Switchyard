@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::core::algorithm::Driver;
+use crate::core::algorithm::{AnswerSummary, Driver};
+use crate::core::state::State;
 use crate::{LibsyError, Result};
 use async_trait::async_trait;
 use switchyard_protocol::{Category, ModelId, Request, Response};
@@ -17,6 +18,9 @@ pub struct Score {
     /// that category is what the turn falls through on failure. A decision made without
     /// a category leaves this `None`.
     pub category: Option<Category>,
+    /// A hold, recovery override, or assignment requires this target. Processors
+    /// cannot revise a locked pick. The host may still fall back if the call fails.
+    pub target_locked: bool,
 }
 
 /// A classifier's verdict for a request: a set of target [`Score`]s, flagged by how
@@ -74,7 +78,7 @@ fn argmax(scores: &[Score]) -> Result<Option<Score>> {
 
 /// Scores targets from the current request and the composition's state.
 #[async_trait]
-pub trait Classifier<S = ()>: Send + Sync {
+pub trait Classifier: Send + Sync {
     /// Score the classifier's targets given the current state and request.
     ///
     /// `driver` lets a classifier inspect runtime models and offload model calls.
@@ -86,10 +90,18 @@ pub trait Classifier<S = ()>: Send + Sync {
     /// only read it.
     async fn score(
         &self,
-        state: &mut S,
+        state: &mut State,
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)>;
+
+    /// Whether a stateful composition should request served-answer reports.
+    fn tracks_answers(&self) -> bool {
+        false
+    }
+
+    /// Folds the answer the host served for this session into the composition's state.
+    fn observe_answer(&self, _state: &mut State, _answer: AnswerSummary) {}
 }
 
 #[cfg(test)]
@@ -104,6 +116,7 @@ mod tests {
             target: ModelId::from(target),
             confidence,
             category: None,
+            target_locked: false,
         }
     }
 
@@ -180,20 +193,23 @@ mod tests {
     struct RecordingClassifier;
 
     #[async_trait]
-    impl Classifier<bool> for RecordingClassifier {
+    impl Classifier for RecordingClassifier {
         async fn score(
             &self,
-            state: &mut bool,
+            state: &mut State,
             request: &mut Request,
             _driver: &Driver,
         ) -> Result<(Classification, Option<Response>)> {
-            *state = true;
+            state
+                .extra
+                .insert("ran".to_string(), crate::core::state::StateValue::Count(1));
             let target = request.model_id().unwrap_or(ModelId::from("auto"));
             Ok((
                 Classification::Scores(vec![Score {
                     target,
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -202,7 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn classifier_reads_request_and_mutates_state() -> Result<()> {
-        let mut state = false;
+        let mut state = State::default();
         let mut request = Request {
             llm_request: text_request(Some("strong".to_string()), "hi"),
             raw_request: None,
@@ -215,7 +231,10 @@ mod tests {
             classification.argmax(false)?.map(|s| s.target),
             Some(ModelId::from("strong"))
         );
-        assert!(state);
+        assert_eq!(
+            state.extra.get("ran"),
+            Some(&crate::core::state::StateValue::Count(1))
+        );
         Ok(())
     }
 
@@ -226,7 +245,7 @@ mod tests {
     impl Classifier for RewritingClassifier {
         async fn score(
             &self,
-            _state: &mut (),
+            _state: &mut State,
             request: &mut Request,
             _driver: &Driver,
         ) -> Result<(Classification, Option<Response>)> {
@@ -236,6 +255,7 @@ mod tests {
                     target: ModelId::from("rewritten"),
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -244,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn classifier_rewrites_the_request_in_place() -> Result<()> {
-        let mut state = ();
+        let mut state = State::default();
         let mut request = Request {
             llm_request: text_request(Some("auto".to_string()), "hi"),
             raw_request: None,

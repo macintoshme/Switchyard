@@ -14,13 +14,12 @@ use super::util::subagent::SubagentGate;
 use crate::algorithms::llm_class::DefaultCategoryClassifier;
 use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::Classifier;
-use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
 
 /// Runtime components for delegated sub-agent routing.
 pub struct SubagentRouterConfig {
     /// Classifier invoked for delegated work according to `classify_trigger`.
-    pub classifier: Arc<dyn Classifier<State>>,
+    pub classifier: Arc<dyn Classifier>,
     /// Child model category used when `classifier` abstains.
     pub default_target: Category,
     /// Controls whether each child is classified once or on every request.
@@ -44,7 +43,7 @@ impl SubagentRouterConfig {
 /// Routes delegated work independently while preserving the parent algorithm for other traffic.
 pub struct SubagentRouter {
     parent: Arc<dyn Algorithm>,
-    subagent: FallThrough<State>,
+    subagent: FallThrough,
     /// Whether the one-time warning about a harness without sub-agent identity has been emitted.
     identity_warning_emitted: AtomicBool,
 }
@@ -117,6 +116,20 @@ impl Algorithm for SubagentRouter {
         self.parent.name()
     }
 
+    /// Only the parent lane contributes observations to the parent's history.
+    fn tracks_calls(&self, request: &Request) -> bool {
+        !request
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::is_subagent_work)
+            && self.parent.tracks_calls(request)
+    }
+
+    /// Forwards feedback for the parent calls admitted by `tracks_calls`.
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+        self.parent.observe_call(session_id, call).await;
+    }
+
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         if request
             .metadata
@@ -151,7 +164,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Classifier<State> for ScriptedClassifier {
+    impl Classifier for ScriptedClassifier {
         async fn score(
             &self,
             _state: &mut State,
@@ -168,6 +181,7 @@ mod tests {
                     confidence: 1.0,
                     target: driver.first_model_for(&category)?.clone(),
                     category: Some(category),
+                    target_locked: false,
                 }],
                 None => Vec::new(),
             };
@@ -193,7 +207,7 @@ mod tests {
         }))
     }
 
-    fn configured(classifier: Arc<dyn Classifier<State>>) -> crate::Result<Arc<SubagentRouter>> {
+    fn configured(classifier: Arc<dyn Classifier>) -> crate::Result<Arc<SubagentRouter>> {
         Ok(Arc::new(SubagentRouter::new(
             Arc::new(Passthrough),
             SubagentRouterConfig {
