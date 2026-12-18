@@ -6,6 +6,7 @@ name: Build and publish container image
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       build_tag:
@@ -49,6 +50,10 @@ jobs:
             echo "tags<<EOF"
             if [ -n "${BUILD_TAG}" ]; then
               echo "${repo}:${BUILD_TAG}"
+            elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              # Version-tag pushes (e.g. the v0.4.0-mac.1 fork snapshots)
+              # publish only their own tag; never touch :main.
+              echo "${repo}:${GITHUB_REF_NAME}"
             else
               echo "${repo}:main"
               echo "${repo}:sha-${GITHUB_SHA}"
