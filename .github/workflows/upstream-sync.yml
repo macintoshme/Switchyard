@@ -2,6 +2,9 @@
 # sync with NVIDIA-NeMo/Switchyard, then dispatch image builds. Purely
 # additive — not present upstream — so upstream pulls merge clean.
 #
+# Runs only when triggered manually. A daily schedule was disabled by
+# GitHub for excessive scheduled activity, so do not re-add `schedule:`.
+#
 # Pushes use a repo deploy key (SYNC_DEPLOY_KEY secret): GITHUB_TOKEN
 # cannot push refs that carry upstream workflow files. Image builds are
 # dispatched explicitly via `gh workflow run` with GITHUB_TOKEN
@@ -9,8 +12,6 @@
 name: Sync upstream
 
 on:
-  schedule:
-    - cron: "0 9 * * *" # daily 09:00 UTC
   workflow_dispatch:
 
 permissions:
