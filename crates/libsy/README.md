@@ -44,6 +44,22 @@ contracts come from `switchyard-protocol`.
 The [Dynamo PreProc example](https://github.com/NVIDIA-NeMo/Switchyard/blob/main/examples/dynamo-preproc/README.md)
 adds an optional queue-depth check after task classification.
 
+## Route from observed activity
+
+Record each completed call with `SessionState::append_call`. A custom
+`Algorithm` can use the returned call's `annotations().states` to choose a
+model for the next request. For example, it can use the efficient model
+after exploration and the capable model after editing.
+
+For phase spend, pass a session call observer to
+`Route::execute_with_session_observer` in `switchyard-runner`, or to
+`run_with_session_observer` in `switchyard-llm-client`. Append each callback's
+completed call to the host's `SessionState`. For a streamed answer, the callback
+runs as the host drains it. Read `SessionState::spend_by_phase` with the host's
+pricing catalog to see provider charges, estimates from recorded token usage,
+and counts of unpriced calls. Each call uses the highest-priority category in
+its trajectory annotation. Calls without activity labels have no phase.
+
 ## Concurrent calls and cancellation
 
 An algorithm can poll several `Driver::call_model` or `Driver::call_decision` futures

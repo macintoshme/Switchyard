@@ -8,13 +8,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_stream::try_stream;
-use futures::io::AsyncBufReadExt;
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
 use switchyard_protocol::LlmClientError;
 
 use crate::codecs::FormatCodec;
 use crate::codecs::anthropic::AnthropicMessagesCodec;
+use crate::codecs::converse::AmazonConverseCodec;
 use crate::codecs::openai_chat::OpenAiChatCodec;
 use crate::codecs::responses::OpenAiResponsesCodec;
 use crate::codecs::stream::{
@@ -22,15 +22,13 @@ use crate::codecs::stream::{
 };
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
-use crate::format::FormatId;
+use crate::format::{FormatId, WireFormat};
 use crate::llm::{AggLlmResponse, LlmRequest, ProviderExtensions};
 use crate::policy::TranslationPolicy;
-use crate::sse;
 use crate::{LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError};
+use crate::{codecs::converse, sse};
 
-/// A stream of wire-format event objects in one format — the unframed body of an
-/// SSE response. The serving layer frames each `Value` (e.g. as an SSE
-/// `data:`/`event:` block).
+/// Parsed provider events. The serving layer frames each value as SSE or Amazon EventStream.
 pub type RawEventStream =
     Pin<Box<dyn Stream<Item = std::result::Result<Value, LlmStreamError>> + Send>>;
 
@@ -73,6 +71,7 @@ impl FormatRegistry {
         registry.register(OpenAiChatCodec);
         registry.register(AnthropicMessagesCodec);
         registry.register(OpenAiResponsesCodec);
+        registry.register(AmazonConverseCodec);
         registry
     }
 
@@ -378,7 +377,7 @@ impl TranslationEngine {
         ))
     }
 
-    /// Finishes target-provider stream emission after the source stream closes.
+    /// Flushes buffered source chunks and finishes target emission after stream completion.
     pub fn finish_stream(
         &self,
         state: &mut StreamTranslationState,
@@ -386,7 +385,19 @@ impl TranslationEngine {
     ) -> Result<Vec<Value>> {
         let target = target.into();
         let target_codec = self.stream_registry.codec(target)?;
-        Ok(target_codec.finish(state))
+        let mut events = Vec::new();
+        // Already-normalized events can come from a separately registered source codec.
+        if !state.finished
+            && !state.errored
+            && let Some(source) = state.source.as_ref()
+            && let Ok(source_codec) = self.stream_registry.codec(source.clone())
+        {
+            for chunk in source_codec.finish_decoding(state) {
+                events.extend(target_codec.encode_event(state, chunk));
+            }
+        }
+        events.extend(target_codec.finish(state));
+        Ok(events)
     }
 
     /// Encodes a stream of IR chunks into a stream of target-format wire events.
@@ -477,7 +488,9 @@ impl TranslationEngine {
                     _ => ()
                 }
             }
-            for mut value in codec.finish(&mut state) {
+            let mut final_events = codec.finish(&mut state);
+            let final_error = if state.errored { final_events.pop() } else { None };
+            for mut value in final_events {
                 if let Some(model) = served_model_for_events.as_deref() {
                     codec.stamp_streamed_response_model(&mut value, model);
                 }
@@ -485,12 +498,15 @@ impl TranslationEngine {
                     yield value;
                 }
             }
+            if let Some(error) = final_error {
+                Err(LlmStreamError::Upstream(error))?;
+            }
         };
 
         Ok(Box::pin(events))
     }
 
-    /// Decodes provider SSE bytes into normalized stream events.
+    /// Decodes provider SSE or Amazon EventStream bytes into normalized stream events.
     ///
     /// Operates on raw bytes, not any HTTP client type: the caller adapts its
     /// transport's body stream into `Stream<Item = Result<Vec<u8>, _>>`. Frames are
@@ -501,6 +517,7 @@ impl TranslationEngine {
     /// Other codecs keep reading to include trailing events before `[DONE]` or EOF.
     /// If EOF arrives without a required terminal event, the stream yields a deferred
     /// [`LlmClientError::ResponseTranslation`] error after any valid decoded events.
+    /// Successful completion can yield a final normalized-only event for buffered chunks.
     pub fn decode_stream<S>(
         &self,
         source: impl Into<FormatId>,
@@ -509,124 +526,58 @@ impl TranslationEngine {
     where
         S: Stream<Item = std::result::Result<Vec<u8>, LlmClientError>> + Send + 'static,
     {
-        let marker = sse::done_marker();
         let source_format: FormatId = source.into();
         let codec = self
             .stream_registry
             .codec(source_format.clone())
             .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-        // Adapt the byte-chunk stream into an async line reader. The BufReader
-        // reassembles data split across network chunks (including multi-byte UTF-8),
-        // and `lines()` yields one SSE field line at a time. The stream is boxed to
-        // an `io::Error` item so `into_async_read`'s error bound resolves cleanly. The
-        // source error is boxed intact rather than stringified, so
-        // `llm_client_error_from_io` can recover its original variant on the way out.
-        let io_bytes: Pin<Box<dyn Stream<Item = std::io::Result<Vec<u8>>> + Send>> =
-            Box::pin(bytes.map(|item| item.map_err(std::io::Error::other)));
-        let lines = futures::io::BufReader::new(io_bytes.into_async_read()).lines();
-
+        let is_converse = source_format.as_str() == WireFormat::AmazonConverse.as_str();
+        let mut frames = if is_converse {
+            converse::stream::decode_frames(bytes)
+                .map(|result| {
+                    result
+                        .and_then(|frame| converse::stream::frame_event(&frame))
+                        .map(Some)
+                })
+                .boxed()
+        } else {
+            sse::decode_events(bytes).boxed()
+        };
         let mut state = StreamTranslationState {
             source: Some(source_format.clone()),
-            ..StreamTranslationState::default()
+            ..Default::default()
         };
-        let mut frame = String::new();
-        let mut saw_terminal = false;
-        let mut saw_error = false;
         let stream = Box::pin(try_stream! {
-            futures::pin_mut!(lines);
-            let mut first_line = true;
-            while let Some(line) = lines.next().await {
-                let line = line.map_err(llm_client_error_from_io)?;
-                // SSE permits one optional BOM at the start of the stream.
-                // https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream
-                let line = if first_line {
-                    first_line = false;
-                    line.strip_prefix(sse::UTF8_BOM).unwrap_or(&line)
-                } else {
-                    &line
+            let mut saw_terminal = false;
+            let mut saw_error = false;
+            while let Some(frame) = frames.try_next().await? {
+                let Some(value) = frame else {
+                    saw_terminal |= codec.sse_done_is_terminal();
+                    break;
                 };
-                // A blank line (allowing a bare CR for CRLF streams) ends the frame.
-                if line.trim_end().is_empty() {
-                    let parsed = sse::parse_json_sse_frame(&frame, marker)
-                        .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-                    frame.clear();
-                    match parsed {
-                        sse::SseFrame::Empty => {}
-                        sse::SseFrame::Done => {
-                            saw_terminal |= codec.sse_done_is_terminal();
-                            break;
-                        }
-                        sse::SseFrame::Data(value) => {
-                            saw_terminal |= codec.is_terminal_event(&value);
-                            let normalized = codec.decode_event(&mut state, &value);
-                            saw_error |= normalized.iter().any(|chunk| matches!(
-                                chunk,
-                                LlmResponseChunk::DecodeError { .. }
-                                    | LlmResponseChunk::StreamError { .. }
-                            ));
-                            yield LlmResponseStreamEvent::preserved(
-                                source_format.clone(),
-                                value,
-                                normalized,
-                            );
-                            if saw_terminal && codec.stops_at_terminal_event() {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    frame.push_str(line);
-                    frame.push('\n');
+                saw_terminal |= codec.is_terminal_event(&value);
+                let normalized = codec.decode_event(&mut state, &value);
+                saw_error |= normalized.iter().any(|chunk| matches!(
+                    chunk, LlmResponseChunk::DecodeError { .. } | LlmResponseChunk::StreamError { .. }
+                ));
+                yield LlmResponseStreamEvent::preserved(source_format.clone(), value, normalized);
+                if (saw_error && is_converse) || (saw_terminal && codec.stops_at_terminal_event()) {
+                    break;
                 }
             }
-
-            // A non-standard upstream might omit the final blank line; parse a trailing
-            // complete frame instead of losing its last chunk.
-            #[allow(clippy::collapsible_if)]
-            if !frame.trim_end().is_empty() {
-                let parsed = sse::parse_json_sse_frame(&frame, marker)
-                    .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-                match parsed {
-                    sse::SseFrame::Done => {
-                        saw_terminal |= codec.sse_done_is_terminal();
-                    }
-                    sse::SseFrame::Data(value) => {
-                        saw_terminal |= codec.is_terminal_event(&value);
-                        let normalized = codec.decode_event(&mut state, &value);
-                        saw_error |= normalized.iter().any(|chunk| matches!(
-                            chunk,
-                            LlmResponseChunk::DecodeError { .. }
-                                | LlmResponseChunk::StreamError { .. }
-                        ));
-                        yield LlmResponseStreamEvent::preserved(source_format.clone(), value, normalized);
-                    }
-                    sse::SseFrame::Empty => {}
-                }
-            }
-
             if !saw_terminal && !saw_error {
                 Err(LlmClientError::ResponseTranslation(format!(
                     "{source_format} stream ended before a terminal event"
                 )))?;
             }
+            if !saw_error {
+                let normalized = codec.finish_decoding(&mut state);
+                if !normalized.is_empty() {
+                    yield LlmResponseStreamEvent::new(normalized);
+                }
+            }
         });
         Ok(stream)
-    }
-}
-
-// Recover transport errors wrapped for `AsyncRead`; other reader failures are
-// invalid upstream responses.
-fn llm_client_error_from_io(error: std::io::Error) -> LlmClientError {
-    let kind = error.kind();
-    let message = error.to_string();
-    match error.into_inner() {
-        Some(source) => match source.downcast::<LlmClientError>() {
-            Ok(error) => *error,
-            Err(source) => LlmClientError::InvalidResponse { source },
-        },
-        None => LlmClientError::InvalidResponse {
-            source: Box::new(std::io::Error::new(kind, message)),
-        },
     }
 }
 
